@@ -1,0 +1,1349 @@
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local Stats = game:GetService("Stats")
+local HttpService = game:GetService("HttpService")
+local LocalPlayer = Players.LocalPlayer
+local playerGui = LocalPlayer:WaitForChild("PlayerGui")
+local Config = {
+    SpeedBoostEnabled = false,
+    SpeedBoost = 59,
+    SpeedBoostKey = Enum.KeyCode.Q,
+    SpeedBoost2Enabled = false,
+    SpeedBoost2 = 29,
+    SpeedBoost2Key = Enum.KeyCode.E,
+    AutoRight = false,
+    AutoRightKey = Enum.KeyCode.R,
+    AutoLeft = false,
+    AutoLeftKey = Enum.KeyCode.F,
+    TrackPlayerEnabled = false,
+    TrackPlayerKey = Enum.KeyCode.X,
+    TrackSpeed = 55,
+    TrackDistance = 1.5,
+    Unwalk = false,
+    JumpPowerEnabled = false,
+    JumpPower = 70,
+    GravityEnabled = false,
+    Gravity = 50,
+    AntiRagdollEnabled = false,
+    GalaxyEnabled = false,
+    GalaxyGravityPercent = 70,
+    GalaxyKey = Enum.KeyCode.Z,
+    AutoGrabEnabled = false,
+    AutoGrabRadius = 35,
+}
+local IsShuttingDown = false
+local IsListeningForKey = false
+local CurrentKeybindSetting = nil
+local SpeedBoost1Connection = nil
+local SpeedBoost2Connection = nil
+local AutoGrabConnection = nil
+local AutoGrabScanThread = nil
+local SpamToggleThread = nil
+local CachedGrabbables = {}
+local GRAB_COOLDOWN = 0.001
+local lastGrabTick = 0
+local AutoWalkConnection = nil
+local currentWaypointIndex = 1
+local isAutoWalking = false
+local isReturning = false
+local isPaused = false
+local TrackPlayerConnection = nil
+local TrackTargetPlayer = nil
+local UnwalkConnection = nil
+local OriginalJumpPower = nil
+local GravityController = {Attachment = nil, VectorForce = nil, Connection = nil}
+local galaxyVectorForce = nil
+local galaxyAttachment = nil
+local AntiRagdollConnection = nil
+local RIGHT_PATH = {Vector3.new(-473.32, -7.67, 10.16), Vector3.new(-472.71, -8.14, 29.92), Vector3.new(-472.87, -8.14, 49.50), Vector3.new(-472.45, -8.14, 65.05), Vector3.new(-472.94, -8.14, 82.48), Vector3.new(-475.00, -8.14, 96.84), Vector3.new(-485.50, -6.43, 96.08)}
+local LEFT_PATH = {Vector3.new(-473.31, -7.67, 111.75), Vector3.new(-473.51, -8.14, 87.30), Vector3.new(-473.74, -8.14, 60.58), Vector3.new(-474.04, -8.14, 41.38), Vector3.new(-474.35, -8.14, 25.77), Vector3.new(-485.30, -6.43, 22.36)}
+local RIGHT_RETURN_PATH_FAST = {Vector3.new(-475.23, -8.14, 90.61), Vector3.new(-476.24, -8.14, 57.32), Vector3.new(-475.63, -8.14, 23.36)}
+local LEFT_RETURN_PATH_FAST = {Vector3.new(-474.23, -8.14, 26.51), Vector3.new(-475.15, -8.14, 59.32), Vector3.new(-475.62, -8.06, 97.99)}
+local FORWARD_SPEED = 59
+local RETURN_SPEED = 29
+local function safe(func, ...)
+    local success, result = pcall(func, ...)
+    return success and result or nil
+end
+local function GetCharacter()
+    return safe(function() return LocalPlayer.Character end)
+end
+local function GetHumanoid()
+    local char = GetCharacter()
+    return char and safe(function() return char:FindFirstChildOfClass("Humanoid") end)
+end
+local function GetRootPart()
+    local char = GetCharacter()
+    return char and safe(function() return char:FindFirstChild("HumanoidRootPart") end)
+end
+local function captureJumpPower()
+    local c = GetCharacter()
+    if c then
+        local hum = c:FindFirstChildOfClass("Humanoid")
+        if hum and hum.JumpPower > 0 then
+            OriginalJumpPower = hum.JumpPower
+        end
+    end
+end
+task.spawn(function()
+    task.wait(1)
+    captureJumpPower()
+end)
+LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(1)
+    captureJumpPower()
+end)
+local function isMyBase(plotName)
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots then return false end
+    local plot = plots:FindFirstChild(plotName)
+    if not plot then return false end
+    local sign = plot:FindFirstChild("PlotSign")
+    if sign then
+        local yourBase = sign:FindFirstChild("YourBase")
+        if yourBase and yourBase:IsA("BillboardGui") then
+            return yourBase.Enabled == true
+        end
+    end
+    return false
+end
+local function ScanGrabbables()
+    local results = {}
+    local plots = workspace:FindFirstChild("Plots")
+    if plots then
+        for _, plot in ipairs(plots:GetChildren()) do
+            if plot:IsA("Model") and not isMyBase(plot.Name) then
+                local podiums = plot:FindFirstChild("AnimalPodiums")
+                if podiums then
+                    for _, podium in ipairs(podiums:GetChildren()) do
+                        if podium:IsA("Model") then
+                            local base = podium:FindFirstChild("Base")
+                            local spawn = base and base:FindFirstChild("Spawn")
+                            local attach = spawn and spawn:FindFirstChild("PromptAttachment")
+                            if attach then
+                                for _, p in ipairs(attach:GetChildren()) do
+                                    if p:IsA("ProximityPrompt") then
+                                        table.insert(results, {type = "prompt", prompt = p, part = base or podium})
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                for _, item in ipairs(plot:GetChildren()) do
+                    if item:IsA("Tool") then
+                        local handle = item:FindFirstChild("Handle") or item:FindFirstChildWhichIsA("BasePart")
+                        if handle then
+                            table.insert(results, {type = "tool", tool = item, part = handle})
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for _, folderName in ipairs({"Debris","Drops","Collectibles","DroppedItems"}) do
+        local folder = workspace:FindFirstChild(folderName)
+        if folder then
+            for _, desc in ipairs(folder:GetDescendants()) do
+                if desc:IsA("ProximityPrompt") then
+                    table.insert(results, {type = "prompt", prompt = desc, part = desc.Parent})
+                elseif desc:IsA("Tool") then
+                    local handle = desc:FindFirstChild("Handle") or desc:FindFirstChildWhichIsA("BasePart")
+                    if handle then table.insert(results, {type = "tool", tool = desc, part = handle}) end
+                end
+            end
+        end
+    end
+    for _, item in ipairs(workspace:GetChildren()) do
+        if item:IsA("Tool") then
+            local handle = item:FindFirstChild("Handle") or item:FindFirstChildWhichIsA("BasePart")
+            if handle then table.insert(results, {type = "tool", tool = item, part = handle}) end
+        end
+    end
+    CachedGrabbables = results
+end
+local function StartScan()
+    if AutoGrabScanThread then return end
+    AutoGrabScanThread = task.spawn(function()
+        while Config.AutoGrabEnabled do
+            pcall(ScanGrabbables)
+            task.wait(0.01)
+        end
+    end)
+end
+local function TryGrab(item, humanoid)
+    if item.type == "prompt" then
+        if fireproximityprompt then
+            fireproximityprompt(item.prompt)
+        else
+            item.prompt:InputHoldBegin()
+            task.delay(0, function() if item.prompt and item.prompt.Parent then item.prompt:InputHoldEnd() end end)
+        end
+    elseif item.type == "tool" then
+        pcall(function() humanoid:EquipTool(item.tool) end)
+    end
+end
+local function RunGrabLoop()
+    if AutoGrabConnection then AutoGrabConnection:Disconnect() end
+    AutoGrabConnection = RunService.Heartbeat:Connect(function()
+        if not Config.AutoGrabEnabled then return end
+        local rootPart = GetRootPart()
+        local humanoid = GetHumanoid()
+        if not rootPart or not humanoid then return end
+        local now = tick()
+        if now - lastGrabTick < GRAB_COOLDOWN then return end
+        local myPos = rootPart.Position
+        local radius = Config.AutoGrabRadius
+        local bestDist = radius + 1
+        local bestItem = nil
+        for _, item in ipairs(CachedGrabbables) do
+            if item.part and item.part.Parent then
+                local ok, pos = pcall(function() return item.part:IsA("BasePart") and item.part.Position or item.part:GetPivot().Position end)
+                if ok and pos then
+                    local dist = (pos - myPos).Magnitude
+                    if dist < bestDist then
+                        if (item.type == "prompt" and item.prompt and item.prompt.Parent and item.prompt.Enabled) or (item.type == "tool" and item.tool and item.tool.Parent) then
+                            bestDist = dist
+                            bestItem = item
+                        end
+                    end
+                end
+            end
+        end
+        if bestItem then
+            lastGrabTick = now
+            TryGrab(bestItem, humanoid)
+        end
+    end)
+end
+local function StartSpamToggle()
+    if SpamToggleThread then return end
+    SpamToggleThread = task.spawn(function()
+        while Config.AutoGrabEnabled do
+            RunGrabLoop()
+            task.wait(0.015)
+            if AutoGrabConnection then AutoGrabConnection:Disconnect() AutoGrabConnection = nil end
+            task.wait(0.005)
+        end
+    end)
+end
+local function StopAutoGrab()
+    Config.AutoGrabEnabled = false
+    if SpamToggleThread then task.cancel(SpamToggleThread) SpamToggleThread = nil end
+    if AutoGrabConnection then AutoGrabConnection:Disconnect() AutoGrabConnection = nil end
+    if AutoGrabScanThread then task.cancel(AutoGrabScanThread) AutoGrabScanThread = nil end
+    CachedGrabbables = {}
+end
+local function SetAutoGrab(state)
+    Config.AutoGrabEnabled = state
+    if state then
+        StartScan()
+        StartSpamToggle()
+    else
+        StopAutoGrab()
+    end
+end
+local function ApplySpeedBoost(speedValue)
+    local humanoid = GetHumanoid()
+    local rootPart = GetRootPart()
+    if not humanoid or not rootPart then return end
+    if humanoid.MoveDirection.Magnitude > 0.1 then
+        local moveDir = humanoid.MoveDirection.Unit
+        rootPart.AssemblyLinearVelocity = Vector3.new(moveDir.X * speedValue, rootPart.AssemblyLinearVelocity.Y, moveDir.Z * speedValue)
+    end
+end
+local function StartSpeedBoost1()
+    if SpeedBoost1Connection then SpeedBoost1Connection:Disconnect() end
+    SpeedBoost1Connection = RunService.Heartbeat:Connect(function()
+        if IsShuttingDown then return end
+        if Config.SpeedBoostEnabled then ApplySpeedBoost(Config.SpeedBoost) end
+    end)
+end
+local function StopSpeedBoost1()
+    if SpeedBoost1Connection then SpeedBoost1Connection:Disconnect() SpeedBoost1Connection = nil end
+end
+local function StartSpeedBoost2()
+    if SpeedBoost2Connection then SpeedBoost2Connection:Disconnect() end
+    SpeedBoost2Connection = RunService.Heartbeat:Connect(function()
+        if IsShuttingDown then return end
+        if Config.SpeedBoost2Enabled then ApplySpeedBoost(Config.SpeedBoost2) end
+    end)
+end
+local function StopSpeedBoost2()
+    if SpeedBoost2Connection then SpeedBoost2Connection:Disconnect() SpeedBoost2Connection = nil end
+end
+local function SetupGravity()
+    local hrp = GetRootPart()
+    if not hrp then return end
+    if GravityController.Attachment then GravityController.Attachment:Destroy() end
+    if GravityController.VectorForce then GravityController.VectorForce:Destroy() end
+    if GravityController.Connection then GravityController.Connection:Disconnect() end
+    local attach = Instance.new("Attachment")
+    attach.Name = "GravityControl_Attachment"
+    attach.Parent = hrp
+    GravityController.Attachment = attach
+    local force = Instance.new("VectorForce")
+    force.Name = "GravityControl_Force"
+    force.Attachment0 = attach
+    force.RelativeTo = Enum.ActuatorRelativeTo.World
+    force.ApplyAtCenterOfMass = true
+    force.Force = Vector3.new(0, 0, 0)
+    force.Parent = hrp
+    GravityController.VectorForce = force
+end
+local function StartGravity()
+    if not Config.GravityEnabled then return end
+    SetupGravity()
+    if GravityController.Connection then GravityController.Connection:Disconnect() end
+    GravityController.Connection = RunService.RenderStepped:Connect(function()
+        if IsShuttingDown or not Config.GravityEnabled or not GravityController.VectorForce then return end
+        local hrp = GetRootPart()
+        if not hrp then return end
+        local gravityStrength = Config.Gravity / 100
+        local counterForce = hrp.AssemblyMass * workspace.Gravity * (1 - gravityStrength)
+        GravityController.VectorForce.Force = Vector3.new(0, counterForce, 0)
+    end)
+end
+local function StopGravity()
+    if GravityController.Connection then GravityController.Connection:Disconnect() end
+    if GravityController.VectorForce then GravityController.VectorForce.Force = Vector3.new(0, 0, 0) end
+end
+local function SetupAntiRagdoll()
+    if AntiRagdollConnection then AntiRagdollConnection:Disconnect() end
+    AntiRagdollConnection = RunService.Heartbeat:Connect(function()
+        if IsShuttingDown or not Config.AntiRagdollEnabled then return end
+        local char = GetCharacter()
+        if not char then return end
+        local humanoid = GetHumanoid()
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if humanoid then
+            local humState = humanoid:GetState()
+            if humState == Enum.HumanoidStateType.Physics or humState == Enum.HumanoidStateType.Ragdoll or humState == Enum.HumanoidStateType.FallingDown then
+                humanoid:ChangeState(Enum.HumanoidStateType.Running)
+                if root then
+                    root.Velocity = Vector3.new(0, 0, 0)
+                    root.RotVelocity = Vector3.new(0, 0, 0)
+                end
+            end
+        end
+        for _, obj in ipairs(char:GetDescendants()) do
+            if obj:IsA("Motor6D") and not obj.Enabled then obj.Enabled = true end
+        end
+    end)
+end
+local function StopAntiRagdoll()
+    if AntiRagdollConnection then AntiRagdollConnection:Disconnect() end
+end
+local function SetupUnwalk()
+    if UnwalkConnection then UnwalkConnection:Disconnect() end
+    UnwalkConnection = RunService.Heartbeat:Connect(function()
+        if IsShuttingDown or not Config.Unwalk then return end
+        local humanoid = GetHumanoid()
+        if not humanoid then return end
+        local animator = humanoid:FindFirstChildOfClass("Animator")
+        if animator then
+            for _, track in pairs(animator:GetPlayingAnimationTracks()) do
+                track:Stop()
+            end
+        end
+    end)
+end
+local function setupGalaxyForce()
+    local h = GetRootPart()
+    if not h then return end
+    if galaxyVectorForce then galaxyVectorForce:Destroy() end
+    if galaxyAttachment then galaxyAttachment:Destroy() end
+    galaxyAttachment = Instance.new("Attachment")
+    galaxyAttachment.Parent = h
+    galaxyVectorForce = Instance.new("VectorForce")
+    galaxyVectorForce.Attachment0 = galaxyAttachment
+    galaxyVectorForce.ApplyAtCenterOfMass = true
+    galaxyVectorForce.RelativeTo = Enum.ActuatorRelativeTo.World
+    galaxyVectorForce.Force = Vector3.new(0, 0, 0)
+    galaxyVectorForce.Parent = h
+end
+local function updateGalaxyForce()
+    if not Config.GalaxyEnabled or not galaxyVectorForce then return end
+    local c = GetCharacter()
+    if not c then return end
+    local mass = 0
+    for _, p in ipairs(c:GetDescendants()) do
+        if p:IsA("BasePart") then mass = mass + p:GetMass() end
+    end
+    local tg = 196.2 * (Config.GalaxyGravityPercent / 100)
+    galaxyVectorForce.Force = Vector3.new(0, mass * (196.2 - tg) * 0.95, 0)
+end
+local function adjustGalaxyJump()
+    local hum = GetHumanoid()
+    if not hum then return end
+    if not Config.GalaxyEnabled then
+        hum.JumpPower = 50
+        return
+    end
+    local ratio = math.sqrt((196.2 * (Config.GalaxyGravityPercent / 100)) / 196.2)
+    hum.JumpPower = 50 * ratio
+end
+local function ToggleGalaxy(state)
+    Config.GalaxyEnabled = state
+    if state then
+        setupGalaxyForce()
+        adjustGalaxyJump()
+    else
+        if galaxyVectorForce then galaxyVectorForce:Destroy() end
+        if galaxyAttachment then galaxyAttachment:Destroy() end
+        adjustGalaxyJump()
+    end
+end
+local function StopAutoWalk()
+    if AutoWalkConnection then AutoWalkConnection:Disconnect() end
+    currentWaypointIndex = 1
+    isAutoWalking = false
+    isReturning = false
+    isPaused = false
+    local humanoid = GetHumanoid()
+    if humanoid then humanoid:Move(Vector3.new(0, 0, 0)) end
+    local rootPart = GetRootPart()
+    if rootPart then rootPart.AssemblyLinearVelocity = Vector3.new(0, 0, 0) end
+end
+local function FindClosestWaypoint(position, waypointList)
+    local closestIndex = 1
+    local closestDistance = math.huge
+    for i, waypoint in ipairs(waypointList) do
+        local dist = (Vector3.new(waypoint.X, position.Y, waypoint.Z) - position).Magnitude
+        if dist < closestDistance then
+            closestDistance = dist
+            closestIndex = i
+        end
+    end
+    return closestIndex
+end
+local function StartAutoWalk(direction)
+    StopAutoWalk()
+    local rootPart = GetRootPart()
+    if not rootPart then return end
+    local currentPos = rootPart.Position
+    if direction == "right" then
+        currentWaypointIndex = FindClosestWaypoint(currentPos, RIGHT_PATH)
+    elseif direction == "left" then
+        currentWaypointIndex = FindClosestWaypoint(currentPos, LEFT_PATH)
+    end
+    isAutoWalking = true
+    AutoWalkConnection = RunService.Heartbeat:Connect(function()
+        if IsShuttingDown or (not Config.AutoRight and not Config.AutoLeft) then StopAutoWalk() return end
+        if isPaused then return end
+        local humanoid = GetHumanoid()
+        local rootPart = GetRootPart()
+        if not humanoid or not rootPart or not isAutoWalking then return end
+        local targetPos
+        if isReturning then
+            targetPos = (direction == "right" and RIGHT_RETURN_PATH_FAST or LEFT_RETURN_PATH_FAST)[currentWaypointIndex]
+        else
+            targetPos = (direction == "right" and RIGHT_PATH or LEFT_PATH)[currentWaypointIndex]
+        end
+        if not targetPos then return end
+        local directionVector = (targetPos - rootPart.Position) * Vector3.new(1, 0, 1)
+        local distance = directionVector.Magnitude
+        local moveDirection = directionVector.Unit
+        humanoid:Move(moveDirection)
+        local speedValue = isReturning and RETURN_SPEED or FORWARD_SPEED
+        rootPart.AssemblyLinearVelocity = Vector3.new(moveDirection.X * speedValue, rootPart.AssemblyLinearVelocity.Y, moveDirection.Z * speedValue)
+        if distance < 3.0 then
+            if not isReturning then
+                currentWaypointIndex = currentWaypointIndex + 1
+                if currentWaypointIndex > (direction == "right" and #RIGHT_PATH or #LEFT_PATH) then
+                    isPaused = true
+                    task.delay(0.3, function()
+                        isReturning = true
+                        currentWaypointIndex = 1
+                        isPaused = false
+                    end)
+                end
+            else
+                currentWaypointIndex = currentWaypointIndex + 1
+                if currentWaypointIndex > 3 then
+                    isPaused = true
+                    Config.AutoRight = false
+                    Config.AutoLeft = false
+                    StopAutoWalk()
+                end
+            end
+        end
+    end)
+end
+local function ToggleAutoRight(enabled)
+    Config.AutoRight = enabled
+    if enabled then
+        Config.AutoLeft = false
+        StartAutoWalk("right")
+    else
+        if not Config.AutoLeft then StopAutoWalk() end
+    end
+end
+local function ToggleAutoLeft(enabled)
+    Config.AutoLeft = enabled
+    if enabled then
+        Config.AutoRight = false
+        StartAutoWalk("left")
+    else
+        if not Config.AutoRight then StopAutoWalk() end
+    end
+end
+local function StartTrackPlayer()
+    if TrackPlayerConnection then TrackPlayerConnection:Disconnect() end
+    if not TrackTargetPlayer then return end
+    TrackPlayerConnection = RunService.Heartbeat:Connect(function()
+        if IsShuttingDown or not Config.TrackPlayerEnabled or not TrackTargetPlayer then return end
+        local char = GetCharacter()
+        local targetChar = TrackTargetPlayer.Character
+        if not char or not targetChar then return end
+        local root = char:FindFirstChild("HumanoidRootPart")
+        local targetRoot = targetChar:FindFirstChild("HumanoidRootPart")
+        if not root or not targetRoot then return end
+        local targetCF = targetRoot.CFrame
+        local frontPosition = targetCF.Position + targetCF.LookVector * Config.TrackDistance
+        local direction = (frontPosition - root.Position).Unit
+        local distanceToFront = (frontPosition - root.Position).Magnitude
+        if distanceToFront > 1 then
+            root.AssemblyLinearVelocity = direction * Config.TrackSpeed
+        else
+            root.AssemblyLinearVelocity = Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
+        end
+    end)
+end
+local function StopTrackPlayer()
+    if TrackPlayerConnection then TrackPlayerConnection:Disconnect() end
+    local root = GetRootPart()
+    if root then root.AssemblyLinearVelocity = Vector3.new(0, root.AssemblyLinearVelocity.Y, 0) end
+end
+local function SaveConfig()
+    if writefile then
+        writefile("TrublHub_Duels_Config.json", HttpService:JSONEncode({
+            SpeedBoost = Config.SpeedBoost,
+            SpeedBoost2 = Config.SpeedBoost2,
+            JumpPower = Config.JumpPower,
+            Gravity = Config.Gravity,
+            GalaxyGravityPercent = Config.GalaxyGravityPercent,
+            AutoGrabRadius = Config.AutoGrabRadius,
+        }))
+    end
+end
+local function LoadConfig()
+    if readfile and isfile and isfile("TrublHub_Duels_Config.json") then
+        local d = HttpService:JSONDecode(readfile("TrublHub_Duels_Config.json"))
+        if d.SpeedBoost then Config.SpeedBoost = d.SpeedBoost end
+        if d.SpeedBoost2 then Config.SpeedBoost2 = d.SpeedBoost2 end
+        if d.JumpPower then Config.JumpPower = d.JumpPower end
+        if d.Gravity then Config.Gravity = d.Gravity end
+        if d.GalaxyGravityPercent then Config.GalaxyGravityPercent = d.GalaxyGravityPercent end
+        if d.AutoGrabRadius then Config.AutoGrabRadius = d.AutoGrabRadius end
+    end
+end
+local mainGui = Instance.new("ScreenGui")
+mainGui.Name = "TrublHub_Duels"
+mainGui.ResetOnSpawn = false
+mainGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+mainGui.Parent = playerGui
+local barFrame = Instance.new("Frame")
+barFrame.Name = "Bar"
+barFrame.Size = UDim2.new(0, 260, 0, 30)
+barFrame.Position = UDim2.new(0, 10, 0, 10)
+barFrame.BackgroundColor3 = Color3.fromRGB(14, 14, 14)
+barFrame.BackgroundTransparency = 0.1
+barFrame.BorderSizePixel = 0
+barFrame.ZIndex = 4
+barFrame.Parent = mainGui
+Instance.new("UICorner", barFrame).CornerRadius = UDim.new(0, 10)
+local barStroke = Instance.new("UIStroke")
+barStroke.Color = Color3.fromRGB(255, 0, 0)
+barStroke.Thickness = 2
+barStroke.Parent = barFrame
+local glowStroke1 = Instance.new("UIStroke")
+glowStroke1.Color = Color3.fromRGB(255, 100, 0)
+glowStroke1.Thickness = 6
+glowStroke1.Transparency = 0.7
+glowStroke1.Parent = barFrame
+local glowStroke2 = Instance.new("UIStroke")
+glowStroke2.Color = Color3.fromRGB(255, 200, 100)
+glowStroke2.Thickness = 10
+glowStroke2.Transparency = 0.85
+glowStroke2.Parent = barFrame
+local fpsLabel = Instance.new("TextLabel")
+fpsLabel.Size = UDim2.new(0, 54, 0, 15)
+fpsLabel.Position = UDim2.new(0, 5, 0, 0)
+fpsLabel.BackgroundTransparency = 1
+fpsLabel.Text = "FPS: --"
+fpsLabel.TextColor3 = Color3.new(1, 1, 1)
+fpsLabel.Font = Enum.Font.GothamBold
+fpsLabel.TextSize = 12
+fpsLabel.TextXAlignment = Enum.TextXAlignment.Left
+fpsLabel.ZIndex = 7
+fpsLabel.Parent = barFrame
+local pingLabel = Instance.new("TextLabel")
+pingLabel.Size = UDim2.new(0, 54, 0, 15)
+pingLabel.Position = UDim2.new(0, 5, 0, 15)
+pingLabel.BackgroundTransparency = 1
+pingLabel.Text = "Ping: --"
+pingLabel.TextColor3 = Color3.new(1, 1, 1)
+pingLabel.Font = Enum.Font.GothamBold
+pingLabel.TextSize = 12
+pingLabel.TextYAlignment = Enum.TextYAlignment.Top
+pingLabel.ZIndex = 7
+pingLabel.Parent = barFrame
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, -130, 1, 0)
+titleLabel.Position = UDim2.new(0, 60, 0, 0)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "Trubl Duels"
+titleLabel.TextColor3 = Color3.new(1, 1, 1)
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextSize = 14
+titleLabel.TextXAlignment = Enum.TextXAlignment.Center
+titleLabel.ZIndex = 7
+titleLabel.Parent = barFrame
+local radiusBox = Instance.new("TextBox")
+radiusBox.Size = UDim2.new(0, 28, 0, 13)
+radiusBox.Position = UDim2.new(1, -32, 0, 16)
+radiusBox.BackgroundTransparency = 1
+radiusBox.Text = "8"
+radiusBox.TextColor3 = Color3.new(1, 1, 1)
+radiusBox.Font = Enum.Font.GothamBold
+radiusBox.TextSize = 12
+radiusBox.ZIndex = 9
+radiusBox.Parent = barFrame
+local openButton = Instance.new("TextButton")
+openButton.Size = UDim2.new(0, 42, 1, -4)
+openButton.Position = UDim2.new(1, -46, 0, 2)
+openButton.BackgroundColor3 = Color3.fromRGB(22, 22, 22)
+openButton.Text = "◀ L"
+openButton.TextColor3 = Color3.new(1, 1, 1)
+openButton.Font = Enum.Font.GothamBold
+openButton.TextSize = 14
+openButton.ZIndex = 9
+openButton.Parent = barFrame
+Instance.new("UICorner", openButton).CornerRadius = UDim.new(0, 6)
+local menuFrame = Instance.new("Frame")
+menuFrame.Name = "Menu"
+menuFrame.Size = UDim2.new(0, 260, 0, 0)
+menuFrame.Position = UDim2.new(0, 10, 0, 45)
+menuFrame.BackgroundColor3 = Color3.fromRGB(10, 10, 10)
+menuFrame.ZIndex = 8
+menuFrame.Visible = false
+menuFrame.Parent = mainGui
+Instance.new("UICorner", menuFrame).CornerRadius = UDim.new(0, 8)
+local menuStroke = Instance.new("UIStroke")
+menuStroke.Color = Color3.fromRGB(255, 0, 0)
+menuStroke.Thickness = 2
+menuStroke.Parent = menuFrame
+local menuGlow1 = Instance.new("UIStroke")
+menuGlow1.Color = Color3.fromRGB(255, 100, 0)
+menuGlow1.Thickness = 8
+menuGlow1.Transparency = 0.75
+menuGlow1.Parent = menuFrame
+local menuGlow2 = Instance.new("UIStroke")
+menuGlow2.Color = Color3.fromRGB(255, 200, 100)
+menuGlow2.Thickness = 14
+menuGlow2.Transparency = 0.9
+menuGlow2.Parent = menuFrame
+local scrolling = Instance.new("ScrollingFrame")
+scrolling.Size = UDim2.new(1, 0, 1, -8)
+scrolling.Position = UDim2.new(0, 0, 0, 4)
+scrolling.BackgroundTransparency = 1
+scrolling.ScrollBarThickness = 4
+scrolling.ScrollBarImageColor3 = Color3.fromRGB(255, 0, 0)
+scrolling.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scrolling.Parent = menuFrame
+local listLayout = Instance.new("UIListLayout")
+listLayout.Padding = UDim.new(0, 4)
+listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+listLayout.Parent = scrolling
+local menuPadding = Instance.new("UIPadding")
+menuPadding.PaddingTop = UDim.new(0, 8)
+menuPadding.PaddingLeft = UDim.new(0, 8)
+menuPadding.PaddingRight = UDim.new(0, 8)
+menuPadding.Parent = scrolling
+local ToggleFunctions = {}
+local function createToggle(label, configKey, callback)
+    local toggleFrame = Instance.new("Frame")
+    toggleFrame.Size = UDim2.new(1, -16, 0, 32)
+    toggleFrame.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
+    toggleFrame.BorderSizePixel = 0
+    toggleFrame.Parent = scrolling
+    Instance.new("UICorner", toggleFrame).CornerRadius = UDim.new(0, 6)
+    local toggleStroke = Instance.new("UIStroke")
+    toggleStroke.Color = Color3.fromRGB(60, 60, 60)
+    toggleStroke.Thickness = 1
+    toggleStroke.Parent = toggleFrame
+    local toggleGlow = Instance.new("UIStroke")
+    toggleGlow.Color = Color3.fromRGB(255, 100, 0)
+    toggleGlow.Thickness = 4
+    toggleGlow.Transparency = 0.8
+    toggleGlow.Parent = toggleFrame
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -70, 1, 0)
+    title.Position = UDim2.new(0, 12, 0, 0)
+    title.BackgroundTransparency = 1
+    title.Text = label
+    title.TextColor3 = Color3.fromRGB(220, 220, 220)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 13
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = toggleFrame
+    local switch = Instance.new("TextButton")
+    switch.Size = UDim2.new(0, 42, 0, 22)
+    switch.Position = UDim2.new(1, -54, 0.5, -11)
+    switch.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+    switch.Text = ""
+    switch.AutoButtonColor = false
+    switch.Parent = toggleFrame
+    Instance.new("UICorner", switch).CornerRadius = UDim.new(1, 0)
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 18, 0, 18)
+    knob.Position = UDim2.new(0, 2, 0.5, -9)
+    knob.BackgroundColor3 = Color3.fromRGB(200, 200, 200)
+    knob.Parent = switch
+    Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+    local enabled = false
+    local function updateUI(state)
+        enabled = state
+        if enabled then
+            TweenService:Create(knob, TweenInfo.new(0.2), {Position = UDim2.new(1, -20, 0.5, -9), BackgroundColor3 = Color3.fromRGB(0, 255, 100)}):Play()
+            TweenService:Create(switch, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(0, 180, 0)}):Play()
+        else
+            TweenService:Create(knob, TweenInfo.new(0.2), {Position = UDim2.new(0, 2, 0.5, -9), BackgroundColor3 = Color3.fromRGB(200, 200, 200)}):Play()
+            TweenService:Create(switch, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(40, 40, 40)}):Play()
+        end
+        if callback then callback(enabled) end
+    end
+    switch.MouseButton1Click:Connect(function()
+        updateUI(not enabled)
+    end)
+    if configKey then
+        ToggleFunctions[configKey] = updateUI
+    end
+    return toggleFrame
+end
+local function createSlider(label, minVal, maxVal, default, callback)
+    local sliderFrame = Instance.new("Frame")
+    sliderFrame.Size = UDim2.new(1, -16, 0, 48)
+    sliderFrame.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
+    sliderFrame.BorderSizePixel = 0
+    sliderFrame.Parent = scrolling
+    Instance.new("UICorner", sliderFrame).CornerRadius = UDim.new(0, 6)
+    local sliderStroke = Instance.new("UIStroke")
+    sliderStroke.Color = Color3.fromRGB(60, 60, 60)
+    sliderStroke.Thickness = 1
+    sliderStroke.Parent = sliderFrame
+    local sliderGlow = Instance.new("UIStroke")
+    sliderGlow.Color = Color3.fromRGB(255, 100, 0)
+    sliderGlow.Thickness = 4
+    sliderGlow.Transparency = 0.8
+    sliderGlow.Parent = sliderFrame
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -50, 0, 20)
+    title.Position = UDim2.new(0, 12, 0, 4)
+    title.BackgroundTransparency = 1
+    title.Text = label
+    title.TextColor3 = Color3.fromRGB(220, 220, 220)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 13
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = sliderFrame
+    local valueLabel = Instance.new("TextLabel")
+    valueLabel.Size = UDim2.new(0, 40, 0, 20)
+    valueLabel.Position = UDim2.new(1, -52, 0, 4)
+    valueLabel.BackgroundTransparency = 1
+    valueLabel.Text = tostring(default)
+    valueLabel.TextColor3 = Color3.fromRGB(255, 0, 0)
+    valueLabel.Font = Enum.Font.GothamBold
+    valueLabel.TextSize = 13
+    valueLabel.Parent = sliderFrame
+    local bar = Instance.new("Frame")
+    bar.Size = UDim2.new(1, -24, 0, 6)
+    bar.Position = UDim2.new(0, 12, 0, 30)
+    bar.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+    bar.BorderSizePixel = 0
+    bar.Parent = sliderFrame
+    Instance.new("UICorner", bar).CornerRadius = UDim.new(1, 0)
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new((default - minVal) / (maxVal - minVal), 0, 1, 0)
+    fill.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+    fill.BorderSizePixel = 0
+    fill.Parent = bar
+    Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+    local thumb = Instance.new("Frame")
+    thumb.Size = UDim2.new(0, 14, 0, 14)
+    thumb.Position = UDim2.new((default - minVal) / (maxVal - minVal), -7, 0.5, -7)
+    thumb.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    thumb.BorderSizePixel = 0
+    thumb.Parent = bar
+    Instance.new("UICorner", thumb).CornerRadius = UDim.new(1, 0)
+    local dragging = false
+    bar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local mouseX = input.Position.X
+            local barAbsPos = bar.AbsolutePosition.X
+            local barAbsSize = bar.AbsoluteSize.X
+            local percent = math.clamp((mouseX - barAbsPos) / barAbsSize, 0, 1)
+            local value = math.floor(minVal + (maxVal - minVal) * percent)
+            fill.Size = UDim2.new(percent, 0, 1, 0)
+            thumb.Position = UDim2.new(percent, -7, 0.5, -7)
+            valueLabel.Text = tostring(value)
+            if callback then callback(value) end
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+    return sliderFrame
+end
+createToggle("Speed Boost 1", "SpeedBoost", function(state)
+    Config.SpeedBoostEnabled = state
+    if state then StartSpeedBoost1() else StopSpeedBoost1() end
+end)
+createSlider("Speed Value", 10, 150, Config.SpeedBoost, function(v)
+    Config.SpeedBoost = v
+end)
+createToggle("Speed Boost 2", "SpeedBoost2", function(state)
+    Config.SpeedBoost2Enabled = state
+    if state then StartSpeedBoost2() else StopSpeedBoost2() end
+end)
+createSlider("Speed Value", 10, 150, Config.SpeedBoost2, function(v)
+    Config.SpeedBoost2 = v
+end)
+createToggle("Unwalk", "Unwalk", function(state)
+    Config.Unwalk = state
+    if state then SetupUnwalk() else if UnwalkConnection then UnwalkConnection:Disconnect() end end
+end)
+createToggle("Jump Power", "JumpPowerEnabled", function(state)
+    Config.JumpPowerEnabled = state
+    local hum = GetHumanoid()
+    if hum then
+        if state then
+            if not OriginalJumpPower then OriginalJumpPower = hum.JumpPower end
+            hum.JumpPower = Config.JumpPower
+        else
+            if OriginalJumpPower then hum.JumpPower = OriginalJumpPower end
+        end
+    end
+end)
+createSlider("Jump Power", 50, 500, Config.JumpPower, function(v)
+    Config.JumpPower = v
+    local hum = GetHumanoid()
+    if hum and Config.JumpPowerEnabled then hum.JumpPower = v end
+end)
+createToggle("Gravity Control", "GravityEnabled", function(state)
+    Config.GravityEnabled = state
+    if state then StartGravity() else StopGravity() end
+end)
+createSlider("Gravity", 10, 100, Config.Gravity, function(v)
+    Config.Gravity = v
+    if Config.GravityEnabled then StartGravity() end
+end)
+createToggle("Anti Ragdoll", "AntiRagdollEnabled", function(state)
+    Config.AntiRagdollEnabled = state
+    if state then SetupAntiRagdoll() else StopAntiRagdoll() end
+end)
+createToggle("Auto Right", "AutoRight", function(state)
+    ToggleAutoRight(state)
+end)
+createToggle("Auto Left", "AutoLeft", function(state)
+    ToggleAutoLeft(state)
+end)
+createToggle("Track Player", "TrackPlayer", function(state)
+    Config.TrackPlayerEnabled = state
+    if state then StartTrackPlayer() else StopTrackPlayer() end
+end)
+createToggle("Galaxy Mode", "GalaxyEnabled", function(state)
+    ToggleGalaxy(state)
+end)
+createSlider("Galaxy Gravity %", 25, 130, Config.GalaxyGravityPercent, function(v)
+    Config.GalaxyGravityPercent = v
+    if Config.GalaxyEnabled then adjustGalaxyJump() end
+end)
+createToggle("Auto Grab", "AutoGrab", function(state)
+    SetAutoGrab(state)
+end)
+createSlider("Grab Radius", 10, 80, Config.AutoGrabRadius, function(v)
+    Config.AutoGrabRadius = v
+end)
+local openDropdown = false
+local dragStartPos = nil
+local isDraggingBar = false
+local barDragThreshold = 5
+barFrame.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragStartPos = input.Position
+        isDraggingBar = true
+    end
+end)
+barFrame.InputChanged:Connect(function(input)
+    if isDraggingBar and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStartPos
+        if math.abs(delta.X) > barDragThreshold or math.abs(delta.Y) > barDragThreshold then
+            barFrame.Position = UDim2.new(0, barFrame.Position.X.Offset + delta.X, 0, barFrame.Position.Y.Offset + delta.Y)
+            dragStartPos = input.Position
+        end
+    end
+end)
+barFrame.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        local endPos = input.Position
+        local moved = (endPos - dragStartPos).Magnitude
+        isDraggingBar = false
+        if moved < barDragThreshold then
+            openDropdown = not openDropdown
+            menuFrame.Visible = openDropdown
+            if openDropdown then
+                menuFrame:TweenSize(UDim2.new(0, 260, 0, 520), "Out", "Quad", 0.25, true)
+            else
+                menuFrame:TweenSize(UDim2.new(0, 260, 0, 0), "Out", "Quad", 0.25, true)
+            end
+        end
+    end
+end)
+openButton.MouseButton1Click:Connect(function()
+    openDropdown = not openDropdown
+    menuFrame.Visible = openDropdown
+    if openDropdown then
+        menuFrame:TweenSize(UDim2.new(0, 260, 0, 520), "Out", "Quad", 0.25, true)
+    else
+        menuFrame:TweenSize(UDim2.new(0, 260, 0, 0), "Out", "Quad", 0.25, true)
+    end
+end)
+RunService.Heartbeat:Connect(function()
+    local fps = math.floor(1 / RunService.Heartbeat:Wait())
+    fpsLabel.Text = "FPS: " .. fps
+    pingLabel.Text = "Ping: " .. math.floor(Stats.Network.ServerStatsItem.DataPing:GetValue()) .. "ms"
+end)
+local function createSpeedBillboard()
+    local char = GetCharacter()
+    if not char then return end
+    local head = char:FindFirstChild("Head")
+    if not head then return end
+    local root = GetRootPart()
+    if not root then return end
+    local speedBillboard = Instance.new("BillboardGui")
+    speedBillboard.AlwaysOnTop = true
+    speedBillboard.Size = UDim2.new(0, 110, 0, 28)
+    speedBillboard.StudsOffset = Vector3.new(0, 2.8, 0)
+    speedBillboard.Adornee = head
+    speedBillboard.Parent = head
+    local speedFrame = Instance.new("Frame")
+    speedFrame.Size = UDim2.new(1, 0, 1, 0)
+    speedFrame.BackgroundTransparency = 0.35
+    speedFrame.Parent = speedBillboard
+    local speedLabel = Instance.new("TextLabel")
+    speedLabel.Size = UDim2.new(1, 0, 1, 0)
+    speedLabel.BackgroundTransparency = 1
+    speedLabel.Text = "SPEED: 0"
+    speedLabel.TextColor3 = Color3.new(1, 1, 1)
+    speedLabel.Font = Enum.Font.GothamBold
+    speedLabel.TextSize = 13
+    speedLabel.Parent = speedFrame
+    RunService.Heartbeat:Connect(function()
+        if root then
+            local speed = root.AssemblyLinearVelocity.Magnitude
+            speedLabel.Text = "SPEED: " .. string.format("%.1f", speed)
+        end
+    end)
+end
+UserInputService.InputBegan:Connect(function(input, gpe)
+    if gpe or IsShuttingDown then return end
+    if input.KeyCode == Config.SpeedBoostKey then
+        Config.SpeedBoostEnabled = not Config.SpeedBoostEnabled
+        if Config.SpeedBoostEnabled then StartSpeedBoost1() else StopSpeedBoost1() end
+        if ToggleFunctions["SpeedBoost"] then ToggleFunctions["SpeedBoost"](Config.SpeedBoostEnabled) end
+    end
+    if input.KeyCode == Config.SpeedBoost2Key then
+        Config.SpeedBoost2Enabled = not Config.SpeedBoost2Enabled
+        if Config.SpeedBoost2Enabled then StartSpeedBoost2() else StopSpeedBoost2() end
+        if ToggleFunctions["SpeedBoost2"] then ToggleFunctions["SpeedBoost2"](Config.SpeedBoost2Enabled) end
+    end
+    if input.KeyCode == Config.AutoRightKey then
+        ToggleAutoRight(not Config.AutoRight)
+        if ToggleFunctions["AutoRight"] then ToggleFunctions["AutoRight"](Config.AutoRight) end
+    end
+    if input.KeyCode == Config.AutoLeftKey then
+        ToggleAutoLeft(not Config.AutoLeft)
+        if ToggleFunctions["AutoLeft"] then ToggleFunctions["AutoLeft"](Config.AutoLeft) end
+    end
+    if input.KeyCode == Config.TrackPlayerKey then
+        Config.TrackPlayerEnabled = not Config.TrackPlayerEnabled
+        if Config.TrackPlayerEnabled then StartTrackPlayer() else StopTrackPlayer() end
+        if ToggleFunctions["TrackPlayer"] then ToggleFunctions["TrackPlayer"](Config.TrackPlayerEnabled) end
+    end
+    if input.KeyCode == Config.GalaxyKey then
+        ToggleGalaxy(not Config.GalaxyEnabled)
+        if ToggleFunctions["GalaxyEnabled"] then ToggleFunctions["GalaxyEnabled"](Config.GalaxyEnabled) end
+    end
+end)
+LoadConfig()
+if Config.SpeedBoostEnabled then StartSpeedBoost1() end
+if Config.SpeedBoost2Enabled then StartSpeedBoost2() end
+if Config.Unwalk then SetupUnwalk() end
+if Config.JumpPowerEnabled then
+    local hum = GetHumanoid()
+    if hum then hum.JumpPower = Config.JumpPower end
+end
+if Config.GravityEnabled then StartGravity() end
+if Config.AntiRagdollEnabled then SetupAntiRagdoll() end
+if Config.AutoRight then ToggleAutoRight(true) end
+if Config.AutoLeft then ToggleAutoLeft(true) end
+if Config.GalaxyEnabled then ToggleGalaxy(true) end
+if Config.AutoGrabEnabled then SetAutoGrab(true) end
+LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(0.5)
+    if Config.SpeedBoostEnabled then StartSpeedBoost1() end
+    if Config.SpeedBoost2Enabled then StartSpeedBoost2() end
+    if Config.Unwalk then SetupUnwalk() end
+    if Config.JumpPowerEnabled then
+        local hum = GetHumanoid()
+        if hum then hum.JumpPower = Config.JumpPower end
+    end
+    if Config.GravityEnabled then StartGravity() end
+    if Config.AntiRagdollEnabled then SetupAntiRagdoll() end
+    if Config.AutoRight then ToggleAutoRight(true) elseif Config.AutoLeft then ToggleAutoLeft(true) end
+    if Config.GalaxyEnabled then ToggleGalaxy(true) end
+    createSpeedBillboard()
+end)
+createSpeedBillboard()
+local autoGrabFrame = Instance.new("Frame")
+autoGrabFrame.Size = UDim2.new(0, 200, 0, 120)
+autoGrabFrame.Position = UDim2.new(0, 300, 0.5, -60)
+autoGrabFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+autoGrabFrame.BackgroundTransparency = 0.2
+autoGrabFrame.BorderSizePixel = 0
+autoGrabFrame.Parent = mainGui
+Instance.new("UICorner", autoGrabFrame).CornerRadius = UDim.new(0, 8)
+local autoGrabStroke = Instance.new("UIStroke")
+autoGrabStroke.Color = Color3.fromRGB(255, 140, 0)
+autoGrabStroke.Thickness = 2
+autoGrabStroke.Parent = autoGrabFrame
+local autoGrabTitle = Instance.new("TextLabel")
+autoGrabTitle.Size = UDim2.new(1, -20, 0, 30)
+autoGrabTitle.Position = UDim2.new(0, 10, 0, 5)
+autoGrabTitle.BackgroundTransparency = 1
+autoGrabTitle.Text = "AUTO GRAB"
+autoGrabTitle.Font = Enum.Font.GothamBold
+autoGrabTitle.TextSize = 16
+autoGrabTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+autoGrabTitle.TextXAlignment = Enum.TextXAlignment.Left
+autoGrabTitle.Parent = autoGrabFrame
+local autoGrabStatusDot = Instance.new("Frame")
+autoGrabStatusDot.Size = UDim2.new(0, 10, 0, 10)
+autoGrabStatusDot.Position = UDim2.new(0, 15, 0, 52)
+autoGrabStatusDot.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+autoGrabStatusDot.BorderSizePixel = 0
+autoGrabStatusDot.Parent = autoGrabFrame
+Instance.new("UICorner", autoGrabStatusDot).CornerRadius = UDim.new(1, 0)
+local autoGrabStatusText = Instance.new("TextLabel")
+autoGrabStatusText.Size = UDim2.new(1, -40, 0, 20)
+autoGrabStatusText.Position = UDim2.new(0, 30, 0, 47)
+autoGrabStatusText.BackgroundTransparency = 1
+autoGrabStatusText.Text = "INACTIF"
+autoGrabStatusText.Font = Enum.Font.GothamBold
+autoGrabStatusText.TextSize = 12
+autoGrabStatusText.TextColor3 = Color3.fromRGB(255, 255, 255)
+autoGrabStatusText.TextXAlignment = Enum.TextXAlignment.Left
+autoGrabStatusText.Parent = autoGrabFrame
+local autoGrabToggleBtn = Instance.new("TextButton")
+autoGrabToggleBtn.Size = UDim2.new(1, -20, 0, 35)
+autoGrabToggleBtn.Position = UDim2.new(0, 10, 0, 75)
+autoGrabToggleBtn.BackgroundColor3 = Color3.fromRGB(200, 100, 0)
+autoGrabToggleBtn.BackgroundTransparency = 0.6
+autoGrabToggleBtn.BorderSizePixel = 0
+autoGrabToggleBtn.Text = "ACTIVER"
+autoGrabToggleBtn.Font = Enum.Font.GothamBold
+autoGrabToggleBtn.TextSize = 14
+autoGrabToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+autoGrabToggleBtn.Parent = autoGrabFrame
+Instance.new("UICorner", autoGrabToggleBtn).CornerRadius = UDim.new(0, 6)
+autoGrabToggleBtn.MouseButton1Click:Connect(function()
+    SetAutoGrab(not Config.AutoGrabEnabled)
+end)
+local trackPlayerFrame = Instance.new("Frame")
+trackPlayerFrame.Size = UDim2.new(0, 250, 0, 30)
+trackPlayerFrame.Position = UDim2.new(0, 10, 0, 10)
+trackPlayerFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+trackPlayerFrame.BackgroundTransparency = 0.2
+trackPlayerFrame.BorderSizePixel = 0
+trackPlayerFrame.ZIndex = 999999999
+trackPlayerFrame.Visible = false
+trackPlayerFrame.Parent = mainGui
+Instance.new("UICorner", trackPlayerFrame).CornerRadius = UDim.new(0, 8)
+local trackPlayerStroke = Instance.new("UIStroke")
+trackPlayerStroke.Color = Color3.fromRGB(255, 140, 0)
+trackPlayerStroke.Thickness = 4
+trackPlayerStroke.Parent = trackPlayerFrame
+local trackPlayerTitle = Instance.new("TextLabel")
+trackPlayerTitle.Size = UDim2.new(1, -10, 0, 25)
+trackPlayerTitle.Position = UDim2.new(0, 8, 0, 3)
+trackPlayerTitle.BackgroundTransparency = 1
+trackPlayerTitle.Text = "Track Player [X]"
+trackPlayerTitle.Font = Enum.Font.GothamBold
+trackPlayerTitle.TextSize = 14
+trackPlayerTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+trackPlayerTitle.TextXAlignment = Enum.TextXAlignment.Left
+trackPlayerTitle.ZIndex = 999999999
+trackPlayerTitle.Parent = trackPlayerFrame
+local trackPlayerStatusDot = Instance.new("Frame")
+trackPlayerStatusDot.Size = UDim2.new(0, 8, 0, 8)
+trackPlayerStatusDot.Position = UDim2.new(1, -18, 0, 11)
+trackPlayerStatusDot.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+trackPlayerStatusDot.BorderSizePixel = 0
+trackPlayerStatusDot.ZIndex = 999999999
+trackPlayerStatusDot.Parent = trackPlayerFrame
+Instance.new("UICorner", trackPlayerStatusDot).CornerRadius = UDim.new(1, 0)
+local trackPlayerListFrame = Instance.new("ScrollingFrame")
+trackPlayerListFrame.Size = UDim2.new(1, -16, 0, 0)
+trackPlayerListFrame.Position = UDim2.new(0, 8, 0, 30)
+trackPlayerListFrame.BackgroundTransparency = 1
+trackPlayerListFrame.BorderSizePixel = 0
+trackPlayerListFrame.ScrollBarThickness = 3
+trackPlayerListFrame.ScrollBarImageColor3 = Color3.fromRGB(255, 140, 0)
+trackPlayerListFrame.ZIndex = 999999999
+trackPlayerListFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+trackPlayerListFrame.Visible = false
+trackPlayerListFrame.Parent = trackPlayerFrame
+local trackListLayout = Instance.new("UIListLayout")
+trackListLayout.Padding = UDim.new(0, 3)
+trackListLayout.Parent = trackPlayerListFrame
+local function refreshTrackPlayerList()
+    for _, child in ipairs(trackPlayerListFrame:GetChildren()) do
+        if child:IsA("TextButton") then child:Destroy() end
+    end
+    local players = Players:GetPlayers()
+    local count = 0
+    for _, player in ipairs(players) do
+        if player ~= LocalPlayer then
+            count = count + 1
+            local pBtn = Instance.new("TextButton")
+            pBtn.Size = UDim2.new(1, 0, 0, 24)
+            pBtn.BackgroundColor3 = (TrackTargetPlayer == player) and Color3.fromRGB(60, 30, 0) or Color3.fromRGB(15, 0, 15)
+            pBtn.BackgroundTransparency = 0.15
+            pBtn.BorderSizePixel = 0
+            pBtn.Text = player.Name
+            pBtn.Font = Enum.Font.Gotham
+            pBtn.TextSize = 11
+            pBtn.TextColor3 = (TrackTargetPlayer == player) and Color3.fromRGB(255, 200, 100) or Color3.fromRGB(180, 180, 180)
+            pBtn.AutoButtonColor = false
+            pBtn.ZIndex = 999999999
+            pBtn.Parent = trackPlayerListFrame
+            Instance.new("UICorner", pBtn).CornerRadius = UDim.new(0, 5)
+            pBtn.MouseButton1Click:Connect(function()
+                TrackTargetPlayer = player
+                trackPlayerTitle.Text = "Track: " .. player.Name
+                refreshTrackPlayerList()
+                if Config.TrackPlayerEnabled then StartTrackPlayer() end
+            end)
+        end
+    end
+    local listHeight = count * 27
+    local displayHeight = math.min(listHeight, 150)
+    trackPlayerListFrame.CanvasSize = UDim2.new(0, 0, 0, listHeight)
+    trackPlayerListFrame.Size = UDim2.new(1, -16, 0, displayHeight)
+    trackPlayerFrame.Size = UDim2.new(0, 250, 0, 30 + (trackPlayerListFrame.Visible and displayHeight + 8 or 0))
+end
+local trackTitleBtn = Instance.new("TextButton")
+trackTitleBtn.Size = UDim2.new(1, 0, 0, 30)
+trackTitleBtn.BackgroundTransparency = 1
+trackTitleBtn.Text = ""
+trackTitleBtn.ZIndex = 1000000000
+trackTitleBtn.Parent = trackPlayerFrame
+local trackIsDragging = false
+local trackDragStart = nil
+local trackFrameStart = nil
+trackTitleBtn.MouseButton1Down:Connect(function()
+    trackDragStart = UserInputService:GetMouseLocation()
+    trackIsDragging = true
+    trackFrameStart = trackPlayerFrame.Position
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if trackIsDragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local currentPos = Vector2.new(input.Position.X, input.Position.Y)
+        local delta = currentPos - trackDragStart
+        trackPlayerFrame.Position = UDim2.new(trackFrameStart.X.Scale, trackFrameStart.X.Offset + delta.X, trackFrameStart.Y.Scale, trackFrameStart.Y.Offset + delta.Y)
+    end
+end)
+trackTitleBtn.MouseButton1Up:Connect(function()
+    if trackIsDragging then
+        local endPos = UserInputService:GetMouseLocation()
+        local moved = (endPos - trackDragStart).Magnitude
+        trackIsDragging = false
+        if moved < 5 then
+            trackPlayerListFrame.Visible = not trackPlayerListFrame.Visible
+            if trackPlayerListFrame.Visible then refreshTrackPlayerList() end
+            local displayHeight = trackPlayerListFrame.Visible and trackPlayerListFrame.Size.Y.Offset or 0
+            trackPlayerFrame.Size = UDim2.new(0, 250, 0, 30 + (trackPlayerListFrame.Visible and displayHeight + 8 or 0))
+        end
+    end
+end)
+Players.PlayerAdded:Connect(function()
+    task.wait(0.5)
+    if trackPlayerListFrame.Visible then refreshTrackPlayerList() end
+end)
+Players.PlayerRemoving:Connect(function(player)
+    if TrackTargetPlayer == player then
+        TrackTargetPlayer = nil
+        Config.TrackPlayerEnabled = false
+        StopTrackPlayer()
+    end
+    task.wait(0.1)
+    if trackPlayerListFrame.Visible then refreshTrackPlayerList() end
+end)
+local rightPlayFrame = Instance.new("Frame")
+rightPlayFrame.Size = UDim2.new(0, 70, 0, 70)
+rightPlayFrame.Position = UDim2.new(0, 280, 0.5, -90)
+rightPlayFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+rightPlayFrame.BackgroundTransparency = 0.5
+rightPlayFrame.BorderSizePixel = 0
+rightPlayFrame.ZIndex = 10
+rightPlayFrame.Parent = mainGui
+Instance.new("UICorner", rightPlayFrame).CornerRadius = UDim.new(0, 12)
+local rightStroke = Instance.new("UIStroke")
+rightStroke.Color = Color3.fromRGB(255, 140, 0)
+rightStroke.Thickness = 3
+rightStroke.Parent = rightPlayFrame
+local rightTitle = Instance.new("TextLabel")
+rightTitle.Size = UDim2.new(1, 0, 0, 20)
+rightTitle.Position = UDim2.new(0, 0, 0, 8)
+rightTitle.BackgroundTransparency = 1
+rightTitle.Text = "RIGHT"
+rightTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+rightTitle.TextSize = 14
+rightTitle.Font = Enum.Font.GothamBold
+rightTitle.Parent = rightPlayFrame
+local rightPlayText = Instance.new("TextLabel")
+rightPlayText.Size = UDim2.new(1, 0, 0, 25)
+rightPlayText.Position = UDim2.new(0, 0, 0, 28)
+rightPlayText.BackgroundTransparency = 1
+rightPlayText.Text = "PLAY"
+rightPlayText.TextColor3 = Color3.fromRGB(255, 255, 255)
+rightPlayText.TextSize = 18
+rightPlayText.Font = Enum.Font.GothamBlack
+rightPlayText.Parent = rightPlayFrame
+local rightButton = Instance.new("TextButton")
+rightButton.Size = UDim2.new(1, 0, 1, 0)
+rightButton.BackgroundTransparency = 1
+rightButton.Text = ""
+rightButton.ZIndex = 11
+rightButton.Parent = rightPlayFrame
+rightButton.MouseButton1Click:Connect(function()
+    ToggleAutoRight(not Config.AutoRight)
+end)
+local leftPlayFrame = Instance.new("Frame")
+leftPlayFrame.Size = UDim2.new(0, 70, 0, 70)
+leftPlayFrame.Position = UDim2.new(0, 280, 0.5, 20)
+leftPlayFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+leftPlayFrame.BackgroundTransparency = 0.5
+leftPlayFrame.BorderSizePixel = 0
+leftPlayFrame.ZIndex = 10
+leftPlayFrame.Parent = mainGui
+Instance.new("UICorner", leftPlayFrame).CornerRadius = UDim.new(0, 12)
+local leftStroke = Instance.new("UIStroke")
+leftStroke.Color = Color3.fromRGB(255, 140, 0)
+leftStroke.Thickness = 3
+leftStroke.Parent = leftPlayFrame
+local leftTitle = Instance.new("TextLabel")
+leftTitle.Size = UDim2.new(1, 0, 0, 20)
+leftTitle.Position = UDim2.new(0, 0, 0, 8)
+leftTitle.BackgroundTransparency = 1
+leftTitle.Text = "LEFT"
+leftTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+leftTitle.TextSize = 14
+leftTitle.Font = Enum.Font.GothamBold
+leftTitle.Parent = leftPlayFrame
+local leftPlayText = Instance.new("TextLabel")
+leftPlayText.Size = UDim2.new(1, 0, 0, 25)
+leftPlayText.Position = UDim2.new(0, 0, 0, 28)
+leftPlayText.BackgroundTransparency = 1
+leftPlayText.Text = "PLAY"
+leftPlayText.TextColor3 = Color3.fromRGB(255, 255, 255)
+leftPlayText.TextSize = 18
+leftPlayText.Font = Enum.Font.GothamBlack
+leftPlayText.Parent = leftPlayFrame
+local leftButton = Instance.new("TextButton")
+leftButton.Size = UDim2.new(1, 0, 1, 0)
+leftButton.BackgroundTransparency = 1
+leftButton.Text = ""
+leftButton.ZIndex = 11
+leftButton.Parent = leftPlayFrame
+leftButton.MouseButton1Click:Connect(function()
+    ToggleAutoLeft(not Config.AutoLeft)
+end)
+local trackPlayFrame = Instance.new("Frame")
+trackPlayFrame.Size = UDim2.new(0, 70, 0, 70)
+trackPlayFrame.Position = UDim2.new(1, -220, 0.5, -35)
+trackPlayFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+trackPlayFrame.BackgroundTransparency = 0.5
+trackPlayFrame.BorderSizePixel = 0
+trackPlayFrame.ZIndex = 10
+trackPlayFrame.Parent = mainGui
+Instance.new("UICorner", trackPlayFrame).CornerRadius = UDim.new(0, 12)
+local trackStroke = Instance.new("UIStroke")
+trackStroke.Color = Color3.fromRGB(255, 140, 0)
+trackStroke.Thickness = 3
+trackStroke.Parent = trackPlayFrame
+local trackTitle = Instance.new("TextLabel")
+trackTitle.Size = UDim2.new(1, 0, 0, 20)
+trackTitle.Position = UDim2.new(0, 0, 0, 8)
+trackTitle.BackgroundTransparency = 1
+trackTitle.Text = "TRACK"
+trackTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+trackTitle.TextSize = 14
+trackTitle.Font = Enum.Font.GothamBold
+trackTitle.Parent = trackPlayFrame
+local trackPlayText = Instance.new("TextLabel")
+trackPlayText.Size = UDim2.new(1, 0, 0, 25)
+trackPlayText.Position = UDim2.new(0, 0, 0, 28)
+trackPlayText.BackgroundTransparency = 1
+trackPlayText.Text = "PLAYER"
+trackPlayText.TextColor3 = Color3.fromRGB(255, 255, 255)
+trackPlayText.TextSize = 14
+trackPlayText.Font = Enum.Font.GothamBlack
+trackPlayText.Parent = trackPlayFrame
+local trackButton = Instance.new("TextButton")
+trackButton.Size = UDim2.new(1, 0, 1, 0)
+trackButton.BackgroundTransparency = 1
+trackButton.Text = ""
+trackButton.ZIndex = 11
+trackButton.Parent = trackPlayFrame
+trackButton.MouseButton1Click:Connect(function()
+    Config.TrackPlayerEnabled = not Config.TrackPlayerEnabled
+    if Config.TrackPlayerEnabled then
+        StartTrackPlayer()
+        trackPlayFrame.BackgroundColor3 = Color3.fromRGB(0, 255, 0)
+        trackPlayFrame.BackgroundTransparency = 0.3
+    else
+        StopTrackPlayer()
+        trackPlayFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+        trackPlayFrame.BackgroundTransparency = 0.5
+    end
+end)
+local function updateAllToggles()
+    if ToggleFunctions["SpeedBoost"] then ToggleFunctions["SpeedBoost"](Config.SpeedBoostEnabled) end
+    if ToggleFunctions["SpeedBoost2"] then ToggleFunctions["SpeedBoost2"](Config.SpeedBoost2Enabled) end
+    if ToggleFunctions["Unwalk"] then ToggleFunctions["Unwalk"](Config.Unwalk) end
+    if ToggleFunctions["JumpPowerEnabled"] then ToggleFunctions["JumpPowerEnabled"](Config.JumpPowerEnabled) end
+    if ToggleFunctions["GravityEnabled"] then ToggleFunctions["GravityEnabled"](Config.GravityEnabled) end
+    if ToggleFunctions["AntiRagdollEnabled"] then ToggleFunctions["AntiRagdollEnabled"](Config.AntiRagdollEnabled) end
+    if ToggleFunctions["AutoRight"] then ToggleFunctions["AutoRight"](Config.AutoRight) end
+    if ToggleFunctions["AutoLeft"] then ToggleFunctions["AutoLeft"](Config.AutoLeft) end
+    if ToggleFunctions["TrackPlayer"] then ToggleFunctions["TrackPlayer"](Config.TrackPlayerEnabled) end
+    if ToggleFunctions["GalaxyEnabled"] then ToggleFunctions["GalaxyEnabled"](Config.GalaxyEnabled) end
+    if ToggleFunctions["AutoGrab"] then ToggleFunctions["AutoGrab"](Config.AutoGrabEnabled) end
+end
+updateAllToggles()
+if Config.AutoRight then ToggleAutoRight(true) end
+if Config.AutoLeft then ToggleAutoLeft(true) end
+if Config.AutoGrabEnabled then SetAutoGrab(true) end
+if Config.GalaxyEnabled then ToggleGalaxy(true) end
